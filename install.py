@@ -10,6 +10,7 @@
 import argparse
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -66,7 +67,7 @@ def without_block(text):
 
 def url_command():
     # The quoted heredoc keeps a malicious URL from being run by the shell.
-    return f"{BIN}/iterm-open url '\\(id?)' <<'ITERM_OPEN_URL'\n\\(url)\nITERM_OPEN_URL\n"
+    return f"{BIN}/iterm-open url '\\(id?)' '\\(background)' <<'ITERM_OPEN_URL'\n\\(url)\nITERM_OPEN_URL\n"
 
 
 def install_files():
@@ -183,6 +184,32 @@ iterm2.run_until_complete(main)
 '''
 
 
+# Cmd+right-click a link: iTerm2's own preview, which has an "Open in <default browser>" button.
+PREVIEW_CLICK = "Button,1,1,c,"
+POINTER_DEFAULTS = {  # what iTerm2 uses until the user changes a pointer setting
+    "Button,1,1,,": "kContextMenuPointerAction", "Button,2,1,,": "kPasteFromClipboardPointerAction",
+    "Gesture,ThreeFingerSwipeDown,,": "kPrevWindowPointerAction",
+    "Gesture,ThreeFingerSwipeLeft,,": "kPrevTabPointerAction",
+    "Gesture,ThreeFingerSwipeRight,,": "kNextTabPointerAction",
+    "Gesture,ThreeFingerSwipeUp,,": "kNextWindowPointerAction",
+}
+
+
+def set_preview_click(add):
+    raw = subprocess.run(["defaults", "export", DOMAIN, "-"], capture_output=True).stdout
+    actions = plistlib.loads(raw).get("PointerActions") if raw else None
+    if not actions:
+        if not add:
+            return
+        actions = {k: {"Action": v} for k, v in POINTER_DEFAULTS.items()}
+    if add:
+        actions.setdefault(PREVIEW_CLICK, {"Action": "kQuickLookAction"})
+    elif actions.get(PREVIEW_CLICK, {}).get("Action") == "kQuickLookAction":
+        del actions[PREVIEW_CLICK]
+    run("defaults", "write", DOMAIN, "PointerActions", plistlib.dumps(actions).decode())
+    run("defaults", "write", DOMAIN, "QuickLookUsesBrowserEngine", "-bool", "true" if add else "false")
+
+
 def install_settings():
     old = run("defaults", "read", DOMAIN, "UrlHandlerCommand").stdout.strip()
     if old and "iterm-open url" not in old:
@@ -190,6 +217,7 @@ def install_settings():
         say(f"replaced your old URL handler (saved in {STATE}/previous-url-handler.txt)")
     run("defaults", "write", DOMAIN, "UrlHandlerCommand", "-string", url_command())
     run("defaults", "write", DOMAIN, "EnableAPIServer", "-bool", "true")
+    set_preview_click(True)
     install_plugin()
     try:
         made = "ok" in run(VENV_PY, "-I", "-c", MAKE_DEFAULT, timeout=30).stdout
@@ -221,6 +249,7 @@ def uninstall(settings):
     allow_rules(False)
     if settings and "iterm-open url" in run("defaults", "read", DOMAIN, "UrlHandlerCommand").stdout:
         run("defaults", "delete", DOMAIN, "UrlHandlerCommand")
+        set_preview_click(False)
     say(f"removed. Backups are still in {STATE}/backup. The browser plugin and iTerm2's"
         " Python API setting were left as they are.")
 

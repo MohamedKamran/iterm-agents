@@ -37,6 +37,11 @@ Then open a new iTerm2 window and start new agent sessions. macOS may ask whethe
 | Video, audio | `ffplay`, in its own window |
 | Programs | Finder, never launched |
 
+To use your normal browser instead:
+
+- **Option+Cmd+click** a link to open it there directly.
+- **Cmd+right-click** a link for iTerm2's preview, which has an "Open in Safari" (or whichever browser is your default) button.
+
 ## Agents
 
 Just ask in plain words: "run the server in a split", "ask codex to review this", "look at what I have open in vim". Or use it yourself:
@@ -66,7 +71,7 @@ EOF
 
 - Adds `iterm` and `iterm-open` to `~/.local/bin`, and a private Python environment in `~/.config/iterm-open`
 - Adds the profiles Agent Terminal (made the default), Popup and Popup Browser. Your own profiles aren't edited.
-- Sets iTerm2's URL handler and turns on its Python API
+- Sets iTerm2's URL handler, turns on its Python API, and binds Cmd+right-click to its web preview
 - Installs iTerm2's official browser plugin after checking its signature
 - Adds a marked section to the global instructions of the agents you have
 
