@@ -84,7 +84,8 @@ def install_files():
         body = (REPO / "bin" / name).read_text().split("\n", 1)[1]
         target.write_text(f"#!{VENV_PY} -I\n{body}")
         target.chmod(0o755)
-    shutil.copy2(REPO / "lib/set_title.py", STATE / "set_title.py")
+    for name in ("set_title.py", "button.py"):
+        shutil.copy2(REPO / "lib" / name, STATE / name)
     theme = json.loads((REPO / "theme/theme.json").read_text())
     theme.update({
         "Name": "Agent Terminal", "Guid": GUID,
@@ -238,7 +239,7 @@ def install_prompt():
 
 
 def uninstall(settings):
-    for f in (BIN / "iterm", BIN / "iterm-open", STATE / "set_title.py",
+    for f in (BIN / "iterm", BIN / "iterm-open", STATE / "set_title.py", STATE / "button.py",
               *(PROFILES / n for n in ("iterm-agents.json", "iterm-open-popup.json", "iterm-open-link.json"))):
         f.unlink(missing_ok=True)
     shutil.rmtree(STATE / "venv", ignore_errors=True)

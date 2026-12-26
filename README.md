@@ -39,6 +39,7 @@ Then open a new iTerm2 window and start new agent sessions. macOS may ask whethe
 
 To use your normal browser instead:
 
+- Click **`[ ↗ open in browser ]`** above the popup's top right corner. It opens the link you clicked, even if you have since moved to another page.
 - **Option+Cmd+click** a link to open it there directly.
 - **Cmd+right-click** a link for iTerm2's preview, which has an "Open in Safari" (or whichever browser is your default) button.
 

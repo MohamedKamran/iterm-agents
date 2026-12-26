@@ -6,6 +6,7 @@
                                         held: use the default browser. The URL is
                                         read from stdin so it never touches the shell
   iterm-open view PAYLOAD               internal: runs inside the popup
+  iterm-open button PAYLOAD             internal: the button above a browser popup
 
 Text -> nvim, images -> inline, video/audio -> ffplay,
 pdf/svg/web -> iTerm2's browser.
@@ -87,7 +88,7 @@ def popup(session, profile, command="", wait=0.0):
                            input=SCRIPT, capture_output=True, text=True)
         if r.returncode == 0:
             print(r.stdout.strip())
-            return
+            return r.stdout.strip()
         if time.monotonic() >= deadline:
             sys.exit(r.stderr.strip())
         time.sleep(0.1)
@@ -115,9 +116,12 @@ def open_browser(session, url):
         name = f"Popup Browser {time.time_ns()}"
         write_link_profile(name, url)
         try:
-            popup(session, name, wait=8)
+            pane = popup(session, name, wait=8)
         finally:
             write_link_profile("Popup Browser", "about:blank")
+    if pane != "window":  # "window" means there was no room for a floating pane
+        b64 = base64.urlsafe_b64encode(json.dumps([url, pane]).encode()).decode()
+        popup(session, POPUP, f"{HOME}/.local/bin/iterm-open button {b64}")
 
 
 def kind(path):
@@ -209,6 +213,12 @@ def view(payload):
         os.execv(editor, [editor, *([f"+{line}"] if line else []), "--", str(path)])
 
 
+def button(payload):
+    url, pane = json.loads(base64.urlsafe_b64decode(payload))
+    python = str(STATE / "venv/bin/python")
+    os.execv(python, [python, "-I", str(STATE / "button.py"), url, pane])
+
+
 def main(argv):
     STATE.mkdir(parents=True, exist_ok=True)
     if len(argv) >= 3 and argv[0] == "file":
@@ -217,6 +227,8 @@ def main(argv):
         open_url(argv[1], sys.stdin.read().strip(), argv[2:] == ["1"])
     elif len(argv) == 2 and argv[0] == "view":
         view(argv[1])
+    elif len(argv) == 2 and argv[0] == "button":
+        button(argv[1])
     else:
         sys.exit(__doc__)
 
