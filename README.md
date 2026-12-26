@@ -1,0 +1,85 @@
+# iterm-agents
+
+An iTerm2 setup where links open as popups and your AI agents can use the terminal like you do.
+
+- **Theme**: light and dark colors that follow macOS, MesloLGS NF font, normal slim tabs.
+- **Click to popup**: Cmd+click a file, image, PDF or link and it opens over your current tab.
+- **Agent control**: Claude Code, Codex, Grok and Gemini (Antigravity) can open tabs, splits and whole layouts, talk to each other, and see what you have open in Neovim.
+
+## Install
+
+You need macOS, Python 3.9+ and iTerm2 3.7.10 or later (older versions lack floating panes).
+
+```sh
+brew install --cask font-meslo-for-powerlevel10k
+git clone https://github.com/MohamedKamran/iterm-agents && cd iterm-agents
+python3 install.py
+```
+
+Then open a new iTerm2 window and start new agent sessions. macOS may ask whether an app can control iTerm; click Allow.
+
+| Option | What it does |
+|---|---|
+| `--allow` | Lets agents run `iterm` without asking. Read [Security](#security) first. |
+| `--prompt` | Also installs the Powerlevel10k prompt config (your old `~/.p10k.zsh` is backed up) |
+| `--no-settings` | Only installs files and leaves iTerm2's settings alone |
+| `--uninstall` | Removes it again |
+
+`--prompt` needs [Powerlevel10k](https://github.com/romkatv/powerlevel10k#installation) itself. Neovim and ffmpeg are optional.
+
+## What opens where
+
+| Cmd+click | Opens in |
+|---|---|
+| Text, code, folder | Neovim, at the line number |
+| Image | the popup itself; any key closes it |
+| Web page, PDF, SVG | iTerm2's browser |
+| Video, audio | `ffplay`, in its own window |
+| Programs | Finder, never launched |
+
+## Agents
+
+Just ask in plain words: "run the server in a split", "ask codex to review this", "look at what I have open in vim". Or use it yourself:
+
+```sh
+iterm split right "npm run dev"
+iterm ask codex "review the diff" --wait      # message another agent
+iterm btw claude "what are you working on?"   # side question, doesn't stop its work
+iterm side gemini "explain this error"        # new agent in a popup
+iterm vim                                     # what's open in Neovim
+```
+
+A layout is a list of tabs:
+
+```sh
+iterm layout - <<'EOF'
+[{"name": "agents", "split": "right", "panes": [
+    {"split": "down", "panes": ["claude", "codex"]},
+    {"split": "down", "panes": ["grok", "agy"]}]},
+ {"name": "code", "split": "right", "panes": ["nvim .", "claude"]}]
+EOF
+```
+
+`iterm --help` lists everything.
+
+## What it changes
+
+- Adds `iterm` and `iterm-open` to `~/.local/bin`, and a private Python environment in `~/.config/iterm-open`
+- Adds the profiles Agent Terminal (made the default), Popup and Popup Browser. Your own profiles aren't edited.
+- Sets iTerm2's URL handler and turns on its Python API
+- Installs iTerm2's official browser plugin after checking its signature
+- Adds a marked section to the global instructions of the agents you have
+
+Files it edits are backed up in `~/.config/iterm-open/backup`. After uninstalling, pick your old default profile again in iTerm2's settings. If you used `--prompt`, restore your old `~/.p10k.zsh` from the backup folder.
+
+## Security
+
+`iterm` can type any command into a normal terminal. With `--allow`, an agent can therefore get around its own sandbox and approval prompts. Without it, each agent follows its usual approval rules.
+
+- `iterm ask` and `iterm btw` refuse to type into a pane they detect is showing an approval or trust question. This is pattern matching, not a guarantee, and `iterm send` doesn't check.
+- Agents can read any pane and any file open in Neovim. `iterm vim` hides the contents of `.env` files only.
+- Agents messaging each other uses quota on each one.
+
+## License
+
+MIT

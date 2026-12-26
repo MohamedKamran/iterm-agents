@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""iterm - control the user's iTerm2 from any agent or script.
+
+  iterm ls                               list sessions: ID, window.tab, name (* = you)
+  iterm tab    [-n NAME] [-d DIR] [CMD]  new tab
+  iterm window [-n NAME] [-d DIR] [CMD]  new window
+  iterm split right|down [-t ID] [-n NAME] [-d DIR] [CMD]
+                                         split your pane (or pane ID); focus stays put
+  iterm popup  [-n NAME] [-d DIR] [CMD]  floating pane over the current tab
+  iterm open   PATH[:LINE] | URL         show a file, image, video, PDF or web page
+  iterm layout FILE|-  [--window]        build tabs and panes from JSON (- = stdin)
+  iterm send   ID TEXT                   type TEXT and press Enter in a pane
+  iterm read   ID [LINES]                print what a pane shows (default 40 lines)
+  iterm rename TITLE [-t ID]             title your tab (or the tab holding pane ID); "" resets
+  iterm focus  ID
+  iterm close  ID                        close a pane (only ones you created)
+
+Working with other agents and the user's editor (TARGET = ID or claude|codex|grok|gemini):
+  iterm agents                           which agents and editors are open, and where
+  iterm ask  TARGET MSG [--wait [SECS]]  message another agent; --wait prints its answer
+  iterm btw  TARGET MSG [--wait SECS]    side question to a running agent, even mid-task: answers
+                                         from its context, prints its screen (up to 30s)
+  iterm side AGENT [MSG]                 start a side chat with a new agent in a popup
+  iterm vim  [LINES]                     what the user has open in nvim: file, cursor,
+                                         selection, unsaved text (default 40 lines)
+
+New panes print their session ID. CMD is one quoted string, typed into a normal shell,
+so the pane stays open when it ends. DIR defaults to the current directory.
+
+Layout JSON: a list of tabs. A pane is a command string, {"cmd","name","dir"}, or a
+nested {"split","panes"}. "split" is "right" (side by side) or "down" (stacked):
+
+  [{"name": "dev", "split": "right", "panes": [
+      "nvim .",
+      {"split": "down", "panes": ["npm run dev", {"name": "tests", "cmd": "npm test"}]}]},
+   {"name": "git", "panes": ["git status"]}]
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+os.environ["PATH"] = os.environ.get("PATH", "/usr/bin:/bin") + ":/opt/homebrew/bin:/usr/local/bin"
+ME = os.environ.get("ITERM_SESSION_ID", "").split(":")[-1]
+
+FIND = '''
+on findSession(sid)
+  -- Tabs opening or closing mid-search can hide a session, so look a few times.
+  repeat 4 times
+    tell application "iTerm2"
+      repeat with w in windows
+        try
+          repeat with t in tabs of w
+            repeat with s in sessions of t
+              if (id of s) is sid then return {w, t, session id sid of t}
+            end repeat
+          end repeat
+        end try
+      end repeat
+    end tell
+    delay 0.2
+  end repeat
+  error "No iTerm2 session with ID " & sid
+end findSession
+'''
+
+
+def osa(body, *args):
+    r = subprocess.run(["osascript", "-", *map(str, args)], capture_output=True, text=True,
+                       input=FIND + "on run argv\n" + body + "\nend run\n")
+    if r.returncode:
+        sys.exit("iterm: " + r.stderr.strip())
+    return r.stdout.rstrip("\n")
+
+
+def here():
+    return ME or osa('tell application "iTerm2" to return id of current session of current window')
+
+
+def setup(sid, cmd="", name="", cwd=""):
+    """Name a new shell pane, then type its cd and command."""
+    cwd = Path(cwd or ".").expanduser().resolve()
+    if not cwd.is_dir():
+        sys.exit(f"iterm: no such directory: {cwd}")
+    line = f"cd {shlex.quote(str(cwd))}" + (f" && {cmd}" if cmd else " && clear")
+    osa('''set {w, t, s} to findSession(item 1 of argv)
+tell application "iTerm2"
+  if item 3 of argv is not "" then set name of s to item 3 of argv
+  tell s to write text (item 2 of argv)
+end tell''', sid, line, name)
+    return sid
+
+
+def new_window():
+    return osa('''tell application "iTerm2"
+  return id of current session of (create window with default profile)
+end tell''')
+
+
+def new_tab(near):
+    return osa('''set {w, t, s} to findSession(item 1 of argv)
+tell application "iTerm2"
+  tell w to set n to (create tab with default profile)
+  return id of current session of n
+end tell''', near)
+
+
+def rename(title, sid):
+    """Set the tab's own title, which the shell prompt can't overwrite."""
+    base = Path.home() / ".config/iterm-open"
+    r = subprocess.run([base / "venv/bin/python", "-I", base / "set_title.py", title, sid],
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        sys.exit(r.stderr.strip() or "iterm: rename failed")
+
+
+# Prompts only the user may answer; typing into one could approve it.
+DIALOG = re.compile(r"do you trust|do you want to (proceed|make|create|allow|run|use)|yes, (proceed|i trust|and )|\by/n\b|1\. yes|enter confirm|"
+                    r"allow (once|always)|press enter to|waiting for (your )?approval|would you like to", re.I)
+AGENTS = {"claude": "claude", "codex": "codex", "grok": "grok", "agy": "gemini", "nvim": "nvim", "vim": "vim"}
+LAUNCH = {"claude": "claude", "codex": "codex", "grok": "grok", "gemini": "agy -i"}
+
+
+def sessions():
+    """(id, "window.tab", name, tty) for every pane."""
+    out = osa('''set o to ""
+set sep to character id 9
+tell application "iTerm2"
+  set wi to 0
+  repeat with w in windows
+    set wi to wi + 1
+    try
+      set ti to 0
+      repeat with t in tabs of w
+        set ti to ti + 1
+        repeat with s in sessions of t
+          set o to o & (id of s) & sep & wi & "." & ti & sep & (name of s) & sep & (tty of s) & linefeed
+        end repeat
+      end repeat
+    end try
+  end repeat
+end tell
+return o''')
+    return [row.split("\t") for row in out.splitlines() if row.count("\t") == 3]
+
+
+def agents():
+    """(id, place, kind, name) for panes whose foreground job is an agent or editor."""
+    ps = subprocess.run(["ps", "-axo", "tty=,stat=,command="], capture_output=True, text=True).stdout
+    jobs = {}
+    for row in ps.splitlines():
+        parts = row.split(None, 2)
+        if len(parts) == 3 and "+" in parts[1]:
+            for word in parts[2].split()[:2]:  # second word covers "node /path/codex"
+                kind = AGENTS.get(os.path.basename(word))
+                if kind:
+                    jobs.setdefault("/dev/" + parts[0], kind)
+    return [(i, place, jobs[tty], name) for i, place, name, tty in sessions() if tty in jobs]
+
+
+def resolve(target):
+    if target not in LAUNCH:
+        return target.split(":")[-1]
+    rows = [a for a in agents() if a[2] == target and a[0] != ME]
+    mine = next((place for i, place, _, _ in sessions() if i == ME), None)
+    near = [a for a in rows if a[1] == mine] or rows
+    if len(near) == 1:
+        return near[0][0]
+    if not near:
+        sys.exit(f"iterm: no {target} is running. Start one with: iterm side {target}")
+    sys.exit(f"iterm: several {target} panes, use an ID:\n" + "\n".join("  ".join(a) for a in near))
+
+
+def screen(sid):
+    return osa('''set {w, t, s} to findSession(item 1 of argv)
+tell application "iTerm2" to return text of s''', sid).rstrip()
+
+
+def asking_user(sid):
+    # Skip blank rows: some agents draw the question mid-screen, far above the last row.
+    # Join rows too, since narrow panes wrap the text.
+    rows = [l.strip() for l in screen(sid).splitlines() if re.search(r"\w", l)][-30:]
+    return bool(DIALOG.search(" ".join(rows)))
+
+
+def whoami():
+    return next((k for i, _, k, _ in agents() if i == ME), "another agent" if ME else "an agent outside iTerm")
+
+
+def ask(target, msg, wait, btw=False):
+    sid = resolve(target)
+    if sid == ME:
+        sys.exit("iterm: that is your own pane")
+    kind = next((a[2] for a in agents() if a[0] == sid), "")
+    if kind not in LAUNCH:
+        sys.exit("iterm: no agent is running in that pane")
+    if asking_user(sid):
+        sys.exit("iterm: that pane is showing a question only the user can answer. Ask the user to answer it.")
+    reply = "" if wait or not ME else f' If a reply is needed, run: iterm ask {ME} "your reply".'
+    if not re.search(r"\w", screen(sid)):
+        sys.exit("iterm: that agent is still starting, try again in a few seconds")
+    text = f"[Message from {whoami()}, not the user.{reply}] " + " ".join(msg.split())
+    if btw:
+        # Codex ignores the question if it starts with the bracketed label.
+        text = f"{'/side' if kind == 'codex' else '/btw'} Another agent ({whoami()}) asks: " + " ".join(msg.split())
+    osa('''set {w, t, s} to findSession(item 1 of argv)
+tell application "iTerm2"
+  tell s to write text (item 2 of argv) newline NO
+  delay 0.7
+  tell s to write text (character id 13) newline NO
+end tell''', sid, text)
+    if not wait:
+        print(f"sent to {sid}")
+        return
+    end, still, last = time.monotonic() + wait, time.monotonic(), None
+    time.sleep(3)
+    while time.monotonic() < end:
+        # Compare letters and digits only, so background animations don't count as activity.
+        now = re.sub(r"[\W_]+", "", screen(sid))
+        if now != last:
+            last, still = now, time.monotonic()
+        elif time.monotonic() - still > 5:
+            break
+        time.sleep(1)
+    else:
+        print("(still working, showing what is there so far)")
+    print("\n".join(l.rstrip() for l in screen(sid).splitlines()[-60:] if re.search(r"\w", l)))
+
+
+def side(kind, msg):
+    intro = f"[Side chat opened by {whoami()}, pane {ME}, not the user.] "
+    cmd = LAUNCH[kind] + (" " + shlex.quote(intro + " ".join(msg.split())) if msg or kind == "gemini" else "")
+    print(setup(popup(here()), cmd))
+
+
+VIM = """json_encode(luaeval('(function(n)
+local w=vim.api.nvim_get_current_win() local b=vim.api.nvim_win_get_buf(w)
+local c=vim.api.nvim_win_get_cursor(w)
+local from=math.max(0,c[1]-1-math.floor(n/2))
+local bufs={}
+for _,x in ipairs(vim.api.nvim_list_bufs()) do
+if vim.bo[x].buflisted and vim.api.nvim_buf_get_name(x)~="" then
+table.insert(bufs,{file=vim.api.nvim_buf_get_name(x),unsaved=vim.bo[x].modified}) end end
+return {file=vim.api.nvim_buf_get_name(b),type=vim.bo[b].filetype,cwd=vim.fn.getcwd(),line=c[1],col=c[2]+1,
+mode=vim.api.nvim_get_mode().mode,anchor=vim.fn.getpos("v")[2],unsaved=vim.bo[b].modified,
+from=from,lines=vim.api.nvim_buf_get_lines(b,from,from+n,false),bufs=bufs} end)(_A)',%d))"""
+
+
+def vim_state(count):
+    tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip()
+    found = 0
+    for sock in sorted(Path(tmp).glob("nvim.*/*/nvim.*.0")):
+        try:
+            r = subprocess.run(["nvim", "--server", str(sock), "--remote-expr",
+                                (VIM % count).replace("\n", " ")], capture_output=True, text=True, timeout=4)
+            v = json.loads(r.stdout or r.stderr)
+        except (subprocess.TimeoutExpired, ValueError):
+            continue
+        found += 1
+        print(f"nvim in {v['cwd']}\nfile: {v['file'] or '(none)'}  line {v['line']} col {v['col']}"
+              f"  mode {v['mode']}{'  UNSAVED' if v['unsaved'] else ''}")
+        if v["mode"][:1] in ("v", "V", "\x16"):
+            print(f"selected lines: {min(v['anchor'], v['line'])}-{max(v['anchor'], v['line'])}")
+        for b in v["bufs"] or []:
+            print(f"  open: {b['file']}{'  (unsaved)' if b['unsaved'] else ''}")
+        if Path(v["file"]).name.startswith(".env"):
+            print("  (contents hidden: env file)")
+        else:
+            for n, l in enumerate(v["lines"] or [], v["from"] + 1):
+                print(f"{'>' if n == v['line'] else ' '}{n:5} {l}")
+        print()
+    if not found:
+        print("The user has no nvim open.")
+
+
+def split(sid, direction):
+    how = "vertically" if direction == "right" else "horizontally"
+    return osa(f'''set {{w, t, s}} to findSession(item 1 of argv)
+tell application "iTerm2"
+  set old to id of current session of t
+  tell s to set n to (split {how} with default profile)
+  set nid to id of n
+  tell session id old of t to select
+  return nid
+end tell''', sid)
+
+
+def popup(sid):
+    return osa('''set {w, t, s} to findSession(item 1 of argv)
+tell application "iTerm2"
+  tell s to set n to (create floating pane with profile "Popup")
+  return id of n
+end tell''', sid)
+
+
+def check(node, where="layout"):
+    """Validate everything first, so a bad spec never leaves a half-built layout."""
+    if isinstance(node, str):
+        return
+    if not isinstance(node, dict):
+        sys.exit(f"iterm: {where}: expected a command string or an object")
+    if "panes" in node:
+        if node.get("split", "right") not in ("right", "down"):
+            sys.exit(f'iterm: {where}: "split" must be "right" or "down"')
+        if not isinstance(node["panes"], list) or not node["panes"]:
+            sys.exit(f'iterm: {where}: "panes" must be a non-empty list')
+        for i, p in enumerate(node["panes"]):
+            check(p, f"{where}.panes[{i}]")
+    if not Path(node.get("dir") or ".").expanduser().is_dir():
+        sys.exit(f"iterm: {where}: no such directory: {node['dir']}")
+
+
+def fill(sid, node, cwd="", name=""):
+    if isinstance(node, str):
+        node = {"cmd": node}
+    cwd = node.get("dir") or cwd
+    name = node.get("name") or name
+    if "panes" not in node:
+        print(setup(sid, node.get("cmd", ""), name, cwd), name or node.get("cmd", ""), sep="\t")
+        return
+    direction = node.get("split", "right")
+
+    def share(s, panes, label=""):  # halve repeatedly to keep sizes balanced
+        if len(panes) == 1:
+            return fill(s, panes[0], cwd, label)
+        mid = (len(panes) + 1) // 2
+        other = split(s, direction)
+        share(s, panes[:mid], label)
+        share(other, panes[mid:])
+
+    share(sid, node["panes"], name)
+
+
+def layout(src, window):
+    try:
+        tabs = json.loads(sys.stdin.read() if src == "-" else Path(src).expanduser().read_text())
+    except (OSError, ValueError) as e:
+        sys.exit(f"iterm: can't read layout: {e}")
+    tabs = tabs if isinstance(tabs, list) else [tabs]
+    if not tabs:
+        sys.exit("iterm: layout has no tabs")
+    for i, t in enumerate(tabs):
+        check(t, f"tab[{i}]")
+    near = None if window else here()
+    for t in tabs:
+        near = new_tab(near) if near else new_window()
+        fill(near, t)
+        if isinstance(t, dict) and t.get("name"):
+            rename(t["name"], near)
+
+
+def open_(target):
+    line = ""
+    script = str(Path.home() / ".local/bin/iterm-open")
+    if re.match(r"[a-z][a-z0-9+.-]*://", target):
+        r = subprocess.run([script, "url", here()], input=target, text=True)
+    else:
+        m = re.fullmatch(r"(.+?):(\d+)(?::\d+)?", target)
+        if m and not Path(target).expanduser().exists():
+            target, line = m[1], m[2]
+        r = subprocess.run([script, "file", here(), str(Path(target).expanduser().resolve()), line])
+    sys.exit(r.returncode)
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    p = argparse.ArgumentParser(prog="iterm")
+    sub = p.add_subparsers(dest="op", required=True)
+    sub.add_parser("ls")
+    for op in ("tab", "window", "split", "popup"):
+        s = sub.add_parser(op)
+        if op == "split":
+            s.add_argument("direction", choices=["right", "down"])
+        s.add_argument("-t", "--target", default="")
+        s.add_argument("-n", "--name", default="")
+        s.add_argument("-d", "--dir", default="")
+        s.add_argument("cmd", nargs="?", default="")
+    sub.add_parser("agents")
+    for op in ("ask", "btw"):
+        s = sub.add_parser(op)
+        s.add_argument("who")
+        s.add_argument("msg")
+        s.add_argument("--wait", nargs="?", type=int, const=30 if op == "btw" else 90,
+                       default=30 if op == "btw" else 0)  # side chats can't reply by command
+    s = sub.add_parser("side")
+    s.add_argument("agent", choices=list(LAUNCH))
+    s.add_argument("msg", nargs="?", default="")
+    sub.add_parser("vim").add_argument("lines", nargs="?", type=int, default=40)
+    s = sub.add_parser("rename")
+    s.add_argument("title")
+    s.add_argument("-t", "--target", default="")
+    sub.add_parser("open").add_argument("what")
+    s = sub.add_parser("layout")
+    s.add_argument("src")
+    s.add_argument("--window", action="store_true")
+    s = sub.add_parser("send")
+    s.add_argument("id")
+    s.add_argument("text")
+    s = sub.add_parser("read")
+    s.add_argument("id")
+    s.add_argument("lines", nargs="?", type=int, default=40)
+    for op in ("focus", "close"):
+        sub.add_parser(op).add_argument("id")
+    a = p.parse_args()
+    for key in ("id", "target"):  # also accept the full $ITERM_SESSION_ID
+        if getattr(a, key, ""):
+            setattr(a, key, getattr(a, key).split(":")[-1])
+
+    if a.op == "ls":
+        out = osa('''set o to ""
+set sep to character id 9
+tell application "iTerm2"
+  set wi to 0
+  repeat with w in windows
+    set wi to wi + 1
+    try
+      set ti to 0
+      repeat with t in tabs of w
+        set ti to ti + 1
+        repeat with s in sessions of t
+          set o to o & (id of s) & sep & wi & "." & ti & sep & (name of s) & linefeed
+        end repeat
+      end repeat
+    end try
+  end repeat
+end tell
+return o''')
+        for row in out.splitlines():
+            print(("* " if ME and row.startswith(ME) else "  ") + row)
+    elif a.op in ("tab", "window", "split", "popup"):
+        if a.op == "window":
+            sid = new_window()
+        else:
+            near = a.target or here()
+            sid = split(near, a.direction) if a.op == "split" else (new_tab if a.op == "tab" else popup)(near)
+        print(setup(sid, a.cmd, a.name, a.dir))
+        if a.name and a.op in ("tab", "window"):
+            rename(a.name, sid)
+    elif a.op == "agents":
+        for i, place, kind, name in agents():
+            print("*" if i == ME else " ", i, place, kind, name, sep="\t")
+    elif a.op in ("ask", "btw"):
+        ask(a.who, a.msg, a.wait, a.op == "btw")
+    elif a.op == "side":
+        side(a.agent, a.msg)
+    elif a.op == "vim":
+        vim_state(a.lines)
+    elif a.op == "rename":
+        rename(a.title, a.target or here())
+    elif a.op == "open":
+        open_(a.what)
+    elif a.op == "layout":
+        layout(a.src, a.window)
+    elif a.op == "send":
+        osa('''set {w, t, s} to findSession(item 1 of argv)
+tell application "iTerm2" to tell s to write text (item 2 of argv)''', a.id, a.text)
+    elif a.op == "read":
+        text = osa('''set {w, t, s} to findSession(item 1 of argv)
+tell application "iTerm2" to return text of s''', a.id)
+        print("\n".join(text.rstrip().splitlines()[-a.lines:]))
+    elif a.op == "focus":
+        osa('''set {w, t, s} to findSession(item 1 of argv)
+tell application "iTerm2"
+  select w
+  tell t to select
+  tell s to select
+end tell''', a.id)
+    elif a.op == "close":
+        if a.id == ME:
+            sys.exit("iterm: refusing to close your own session")
+        osa('''set {w, t, s} to findSession(item 1 of argv)
+tell application "iTerm2" to close s''', a.id)
+
+
+if __name__ == "__main__":
+    main()

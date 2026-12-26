@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Open things clicked in iTerm2 inside a floating popup pane.
+
+  iterm-open file SESSION PATH [LINE]   clicked file path (Semantic History)
+  iterm-open url SESSION < url          clicked link (UrlHandlerCommand); the URL is
+                                        read from stdin so it never touches the shell
+  iterm-open view PAYLOAD               internal: runs inside the popup
+
+Text -> nvim, images -> inline, video/audio -> ffplay,
+pdf/svg/web -> iTerm2's browser.
+"""
+import base64
+import fcntl
+import json
+import mimetypes
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
+
+os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get(
+    "PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+
+HOME = Path.home()
+STATE = HOME / ".config/iterm-open"
+LINK_PROFILE = HOME / "Library/Application Support/iTerm2/DynamicProfiles/iterm-open-link.json"
+POPUP = "Popup"
+
+SCRIPT = '''
+on run argv
+  set {sid, prof, cmd} to argv
+  tell application "iTerm2"
+    set target to missing value
+    if sid is not "" then
+      repeat with w in windows
+        try
+          repeat with t in tabs of w
+            repeat with s in sessions of t
+              if (id of s) is sid then set target to session id sid of t
+            end repeat
+          end repeat
+        end try
+        if target is not missing value then exit repeat
+      end repeat
+    end if
+    if target is missing value then
+      try
+        set target to current session of current window
+      end try
+    end if
+    if target is not missing value then
+      try
+        if cmd is "" then
+          tell target to set p to (create floating pane with profile prof)
+        else
+          tell target to set p to (create floating pane with profile prof command cmd)
+        end if
+        return id of p
+      on error msg number n
+        if n is 1 then error msg number n
+      end try
+    end if
+    -- No window, locked layout or tmux tab: use a normal window instead.
+    if cmd is "" then
+      create window with profile prof
+    else
+      create window with profile prof command cmd
+    end if
+    return "window"
+  end tell
+end run
+'''
+
+
+def popup(session, profile, command="", wait=0.0):
+    """Open a popup; keep retrying for `wait` seconds while iTerm2 loads the profile."""
+    deadline = time.monotonic() + wait
+    while True:
+        r = subprocess.run(["osascript", "-", session, profile, command],
+                           input=SCRIPT, capture_output=True, text=True)
+        if r.returncode == 0:
+            print(r.stdout.strip())
+            return
+        if time.monotonic() >= deadline:
+            sys.exit(r.stderr.strip())
+        time.sleep(0.1)
+
+
+def write_link_profile(name, url):
+    data = {"Profiles": [{
+        "Name": name,
+        "Guid": "iterm-open-popup-browser",
+        "Dynamic Profile Parent Name": "Agent Terminal",
+        "Custom Command": "Browser",
+        "Initial URL": url,
+        "Prompt Before Closing 2": 0,
+    }]}
+    tmp = STATE / "link.tmp"
+    tmp.write_text(json.dumps(data, indent=2))
+    os.replace(tmp, LINK_PROFILE)
+
+
+def open_browser(session, url):
+    # The profile gets a one-off name per click, so iTerm2 can only find it once
+    # the new URL has loaded. Afterwards it is reset, so the URL isn't kept on disk.
+    with open(STATE / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        name = f"Popup Browser {time.time_ns()}"
+        write_link_profile(name, url)
+        try:
+            popup(session, name, wait=8)
+        finally:
+            write_link_profile("Popup Browser", "about:blank")
+
+
+def kind(path):
+    if path.is_dir():
+        return "reveal" if path.suffix in (".app", ".bundle", ".framework") else "text"
+    out = subprocess.run(["/usr/bin/file", "-b", "-L", "--mime", "--", str(path)],
+                         capture_output=True, text=True).stdout.strip()
+    mime = out.split(";")[0]
+    if mime == "image/svg+xml" or path.suffix.lower() == ".svg" or mime == "application/pdf":
+        return "web"
+    if "charset=binary" not in out or "x-empty" in mime:
+        return "text"
+    if mime == "application/octet-stream":
+        mime = mimetypes.guess_type(path.name)[0] or mime
+    if mime.startswith("image/"):
+        return "image"
+    if mime.startswith(("video/", "audio/")):
+        return "media"
+    # Never launch a program just because its path was clicked.
+    if mime == "application/octet-stream" or "executable" in mime or "mach" in mime:
+        return "reveal"
+    return "other"
+
+
+def open_file(session, raw, line=""):
+    path = Path(raw)
+    if not path.is_absolute() or not path.exists():
+        sys.exit(f"No such file: {raw}")
+    k = kind(path)
+    if k == "web":
+        open_browser(session, "file://" + quote(str(path)))
+    elif k == "reveal":
+        subprocess.run(["open", "-R", str(path)])
+    elif k == "other":
+        subprocess.run(["open", str(path)])
+    else:
+        payload = json.dumps([k, str(path), line if line.isdigit() else ""])
+        b64 = base64.urlsafe_b64encode(payload.encode()).decode()
+        popup(session, POPUP, f"{HOME}/.local/bin/iterm-open view {b64}")
+
+
+def open_url(session, url):
+    parts = urlsplit(url)
+    if parts.scheme in ("http", "https"):
+        open_browser(session, url)
+    elif parts.scheme == "file":
+        open_file(session, unquote(parts.path))
+    elif parts.scheme:
+        subprocess.run(["open", url])  # mailto:, slack:, ... keep their normal app
+
+
+def show_image(path):
+    dims = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
+                          capture_output=True, text=True).stdout.split()
+    nums = [int(x) for x in dims if x.isdigit()]
+    ws = fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8)
+    _, _, xpix, ypix = struct.unpack("HHHH", ws)
+    fits = len(nums) >= 2 and xpix and nums[-2] <= xpix and nums[-1] <= ypix
+    size = "" if fits else "width=100%;height=100%;"
+    data = path.read_bytes()
+    name = base64.b64encode(path.name.encode()).decode()
+    sys.stdout.write(f"\033[2J\033[H\033[?25l\033]1337;File=name={name};size={len(data)};inline=1;"
+                     f"{size}preserveAspectRatio=1;doNotMoveCursor=1:"
+                     f"{base64.b64encode(data).decode()}\a")
+    sys.stdout.flush()
+    old = termios.tcgetattr(0)
+    try:
+        tty.setcbreak(0)
+        os.read(0, 1)  # any key closes
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+
+
+def view(payload):
+    k, raw, line = json.loads(base64.urlsafe_b64decode(payload))
+    path = Path(raw)
+    os.chdir(path if path.is_dir() else path.parent)
+    sys.stdout.write(f"\033]0;{path.name}\a")
+    sys.stdout.flush()
+    if k == "image":
+        show_image(path)
+    elif k == "media":
+        os.execvp("ffplay", ["ffplay", "-hide_banner", "-autoexit", "-i", str(path)])
+    else:
+        editor = shutil.which("nvim") or "/usr/bin/vim"
+        os.execv(editor, [editor, *([f"+{line}"] if line else []), "--", str(path)])
+
+
+def main(argv):
+    STATE.mkdir(parents=True, exist_ok=True)
+    if len(argv) >= 3 and argv[0] == "file":
+        open_file(*argv[1:4])
+    elif len(argv) == 2 and argv[0] == "url":
+        open_url(argv[1], sys.stdin.read().strip())
+    elif len(argv) == 2 and argv[0] == "view":
+        view(argv[1])
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
