@@ -24,6 +24,17 @@ Working with other agents and the user's editor (TARGET = ID or claude|codex|gro
   iterm vim  [LINES]                     what the user has open in nvim: file, cursor,
                                          selection, unsaved text (default 40 lines)
 
+Teams of agents working in parallel, each in its own visible pane of one tab:
+  iterm swarm start NAME -g 'SHARED GOAL' -a '[ROLE=]AGENT[/MODEL][@EFFORT]: TASK' [-a ...] [-d DIR]
+  iterm swarm wait    NAME [SECS]        wait (default 90s), show who is done; prints all
+                                         reports once everyone is. Run again if still working
+  iterm swarm results NAME               print the reports so far
+  iterm swarm say     NAME ROLE|all MSG  follow up, or send one agent's idea to another
+  iterm swarm stop    NAME               close its panes; reports are kept
+
+  iterm swarm start auth-review -g 'Find why login is slow' -a 'codex@high: profile the queries' \\
+      -a 'ideas=gemini@high: list unusual causes' -a 'skeptic=claude: try to disprove the theories'
+
 New panes print their session ID. CMD is one quoted string, typed into a normal shell,
 so the pane stays open when it ends. DIR defaults to the current directory.
 
@@ -36,6 +47,7 @@ nested {"split","panes"}. "split" is "right" (side by side) or "down" (stacked):
    {"name": "git", "panes": ["git status"]}]
 """
 import argparse
+import functools
 import json
 import os
 import re
@@ -46,7 +58,10 @@ import time
 from pathlib import Path
 
 os.environ["PATH"] = os.environ.get("PATH", "/usr/bin:/bin") + ":/opt/homebrew/bin:/usr/local/bin"
-ME = os.environ.get("ITERM_SESSION_ID", "").split(":")[-1]
+SWARMS = Path.home() / ".config/iterm-open/swarms"
+BLOCKED = ("iterm: blocked by your sandbox. Run the iterm command alone, as its own tool call: no other "
+           "commands, ;, &&, |, redirects, $( ) or variables. It is only pre-approved that way. If it was "
+           "already alone, run it again with your tool's normal option for running outside the sandbox.")
 
 FIND = '''
 on findSession(sid)
@@ -74,12 +89,62 @@ def osa(body, *args):
     r = subprocess.run(["osascript", "-", *map(str, args)], capture_output=True, text=True,
                        input=FIND + "on run argv\n" + body + "\nend run\n")
     if r.returncode:
+        if re.search(r"Connection Invalid|\(-600\)|\(-1743\)|not permitted", r.stderr, re.I):
+            sys.exit(BLOCKED)
         sys.exit("iterm: " + r.stderr.strip())
     return r.stdout.rstrip("\n")
 
 
+def ps(columns):
+    try:
+        r = subprocess.run(["/bin/ps", "-axo", columns], capture_output=True, text=True)
+    except OSError:
+        sys.exit(BLOCKED)
+    if r.returncode:
+        sys.exit(BLOCKED)
+    return r.stdout.splitlines()
+
+
+@functools.cache
+def me():
+    """The pane this command was run from, or "" if that can't be told.
+
+    $ITERM_SESSION_ID can't be trusted: agents such as Codex run commands from a shared
+    background service that still has the ID of whichever pane first started it.
+    """
+    procs = {}
+    for row in ps("pid=,ppid=,tty=,command="):
+        pid, ppid, tty_, cmd = (row.split(None, 3) + [""])[:4]
+        procs[pid] = (ppid, tty_, cmd)
+    ttys = {t: i for i, _, _, t in sessions()}
+    pid, kind = str(os.getpid()), ""
+    while pid in procs:
+        ppid, tty_, cmd = procs[pid]
+        if "/dev/" + tty_ in ttys:
+            return ttys["/dev/" + tty_]
+        for word in cmd.split()[:2]:
+            kind = kind or AGENTS.get(os.path.basename(word), "")
+        pid = ppid
+    if not kind:
+        env = os.environ.get("ITERM_SESSION_ID", "").split(":")[-1]
+        return env if env in ttys.values() else ""
+    # Service: find the pane of the same agent in this folder, preferring the busy one.
+    mine = [a for a in agents() if a[2] == kind]
+    if len(mine) > 1:
+        here_ = os.path.realpath(os.getcwd())
+        where = {}
+        for pid, (_, tty_, cmd) in procs.items():
+            if any(AGENTS.get(os.path.basename(w)) == kind for w in cmd.split()[:2]) and "/dev/" + tty_ in ttys:
+                out = subprocess.run(["/usr/sbin/lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
+                where[ttys["/dev/" + tty_]] = out.rpartition("\nn")[2].strip()
+        mine = [a for a in mine if where.get(a[0]) == here_] or mine
+    if len(mine) > 1:
+        mine = [a for a in mine if re.match(r"[\u2800-\u28ff]", a[3])]
+    return mine[0][0] if len(mine) == 1 else ""
+
+
 def here():
-    return ME or osa('tell application "iTerm2" to return id of current session of current window')
+    return me() or osa('tell application "iTerm2" to return id of current session of current window')
 
 
 def setup(sid, cmd="", name="", cwd=""):
@@ -151,9 +216,8 @@ return o''')
 
 def agents():
     """(id, place, kind, name) for panes whose foreground job is an agent or editor."""
-    ps = subprocess.run(["ps", "-axo", "tty=,stat=,command="], capture_output=True, text=True).stdout
     jobs = {}
-    for row in ps.splitlines():
+    for row in ps("tty=,stat=,command="):
         parts = row.split(None, 2)
         if len(parts) == 3 and "+" in parts[1]:
             for word in parts[2].split()[:2]:  # second word covers "node /path/codex"
@@ -166,8 +230,8 @@ def agents():
 def resolve(target):
     if target not in LAUNCH:
         return target.split(":")[-1]
-    rows = [a for a in agents() if a[2] == target and a[0] != ME]
-    mine = next((place for i, place, _, _ in sessions() if i == ME), None)
+    rows = [a for a in agents() if a[2] == target and a[0] != me()]
+    mine = next((place for i, place, _, _ in sessions() if i == me()), None)
     near = [a for a in rows if a[1] == mine] or rows
     if len(near) == 1:
         return near[0][0]
@@ -189,19 +253,19 @@ def asking_user(sid):
 
 
 def whoami():
-    return next((k for i, _, k, _ in agents() if i == ME), "another agent" if ME else "an agent outside iTerm")
+    return next((k for i, _, k, _ in agents() if i == me()), "another agent" if me() else "an agent outside iTerm")
 
 
-def ask(target, msg, wait, btw=False):
+def ask(target, msg, wait, btw=False, plain=False):
     sid = resolve(target)
-    if sid == ME:
+    if sid == me():
         sys.exit("iterm: that is your own pane")
     kind = next((a[2] for a in agents() if a[0] == sid), "")
     if kind not in LAUNCH:
         sys.exit("iterm: no agent is running in that pane")
     if asking_user(sid):
         sys.exit("iterm: that pane is showing a question only the user can answer. Ask the user to answer it.")
-    reply = "" if wait or not ME else f' If a reply is needed, run: iterm ask {ME} "your reply".'
+    reply = "" if wait or plain or not me() else f' If a reply is needed, run: iterm ask {me()} "your reply".'
     if not re.search(r"\w", screen(sid)):
         sys.exit("iterm: that agent is still starting, try again in a few seconds")
     text = f"[Message from {whoami()}, not the user.{reply}] " + " ".join(msg.split())
@@ -233,7 +297,7 @@ end tell''', sid, text)
 
 
 def side(kind, msg):
-    intro = f"[Side chat opened by {whoami()}, pane {ME}, not the user.] "
+    intro = f"[Side chat opened by {whoami()}, pane {me()}, not the user.] "
     cmd = LAUNCH[kind] + (" " + shlex.quote(intro + " ".join(msg.split())) if msg or kind == "gemini" else "")
     print(setup(popup(here()), cmd))
 
@@ -321,8 +385,7 @@ def fill(sid, node, cwd="", name=""):
     cwd = node.get("dir") or cwd
     name = node.get("name") or name
     if "panes" not in node:
-        print(setup(sid, node.get("cmd", ""), name, cwd), name or node.get("cmd", ""), sep="\t")
-        return
+        return [(setup(sid, node.get("cmd", ""), name, cwd), name or node.get("cmd", ""))]
     direction = node.get("split", "right")
 
     def share(s, panes, label=""):  # halve repeatedly to keep sizes balanced
@@ -330,10 +393,9 @@ def fill(sid, node, cwd="", name=""):
             return fill(s, panes[0], cwd, label)
         mid = (len(panes) + 1) // 2
         other = split(s, direction)
-        share(s, panes[:mid], label)
-        share(other, panes[mid:])
+        return share(s, panes[:mid], label) + share(other, panes[mid:])
 
-    share(sid, node["panes"], name)
+    return share(sid, node["panes"], name)
 
 
 def layout(src, window):
@@ -349,9 +411,178 @@ def layout(src, window):
     near = None if window else here()
     for t in tabs:
         near = new_tab(near) if near else new_window()
-        fill(near, t)
+        for pane in fill(near, t):
+            print(*pane, sep="\t")
         if isinstance(t, dict) and t.get("name"):
             rename(t["name"], near)
+
+
+MEMBER = re.compile(r"(?:([\w-]+)=)?(claude|codex|grok|gemini)(?:/([^\s@:]+))?(?:@(\w+))?:\s*(.+)", re.S)
+
+
+def agent_argv(kind, model, effort, prompt):
+    if kind == "codex":
+        return ["codex", *(["-m", model] if model else []),
+                *(["-c", f'model_reasoning_effort="{effort}"'] if effort else []), prompt]
+    flags = (["--model", model] if model else []) + (["--effort", effort] if effort else [])
+    return ["agy", *flags, "-i", prompt] if kind == "gemini" else [kind, *flags, prompt]
+
+
+def swarm_dir(name):
+    d = SWARMS / name
+    if not re.fullmatch(r"[\w-]+", name) or not (d / "team.json").exists():
+        known = sorted(p.parent.name for p in SWARMS.glob("*/team.json"))
+        sys.exit(f"iterm: no swarm called {name}. Known: {', '.join(known)}" if known else
+                 f"iterm: can't find swarm {name}. If you did start it, this is your sandbox. " + BLOCKED[7:])
+    return d, json.loads((d / "team.json").read_text())
+
+
+def swarm_start(name, goal, specs, cwd):
+    if not 1 <= len(specs) <= 8:
+        sys.exit("iterm: a swarm needs 1 to 8 agents (-a)")
+    base = re.sub(r"[^\w-]+", "-", name).strip("-").lower() or "swarm"
+    name, n = base, 2
+    while (SWARMS / name).exists():
+        name, n = f"{base}-{n}", n + 1
+    team = {}
+    for spec in specs:
+        m = MEMBER.fullmatch(spec.strip())
+        if not m:
+            sys.exit(f"iterm: can't read -a '{spec[:60]}'. Use '[ROLE=]AGENT[/MODEL][@EFFORT]: TASK'")
+        role, kind, model, effort, task = m.groups()
+        role, k = role or kind, 2
+        while role in team:
+            role, k = f"{m[1] or kind}-{k}", k + 1
+        team[role] = {"kind": kind, "model": model, "effort": effort, "task": task}
+    folder = SWARMS / name
+    folder.mkdir(parents=True)
+    for role, t in team.items():
+        mates = "\n".join(f"- {r} ({o['kind']}): {o['task']}" for r, o in team.items() if r != role)
+        (folder / f"{role}.prompt").write_text(
+            f"You are \"{role}\" in the agent team \"{name}\". Another agent leads it for the user.\n\n"
+            + (f"Shared goal: {goal}\n\n" if goal else "") + f"Your task: {t['task']}\n\n"
+            + (f"Teammates, working at the same time:\n{mates}\n\n" if mates else "")
+            + "Rules:\n"
+            "- Do your own part properly, with real evidence. Say what is unverified.\n"
+            "- Don't edit files unless your task says to, and never edit a teammate's files.\n"
+            "- Don't start other agents or swarms.\n"
+            f"- To ask or challenge a teammate: iterm swarm say {name} ROLE 'message' --from {role}\n"
+            f"- When finished, you must hand in your full answer: iterm swarm report {name} {role} 'your full answer'\n"
+            "  Use single quotes, and write apostrophes as \u2019. If it is already in a file: --file PATH.\n"
+            "- Run every iterm command alone as its own tool call, never joined with other commands.\n")
+    here_ = me() or here()
+    roles = list(team)
+    node = [{"name": r, "cmd": f"{shlex.quote(str(Path(__file__).resolve()))} _agent {name} {r}", "dir": cwd} for r in roles]
+    columns = [node[i:i + 2] for i in range(0, len(node), 2)] if len(node) > 2 else [[x] for x in node]
+    grid = {"split": "right", "panes": [c[0] if len(c) == 1 else {"split": "down", "panes": c} for c in columns]}
+    (folder / "team.json").write_text(json.dumps(team))
+    tab = new_tab(here_)
+    for sid, role in fill(tab, grid):
+        team[role]["pane"] = sid
+    (folder / "team.json").write_text(json.dumps(team, indent=2))
+    rename(name, tab)
+    print(f"swarm: {name}")
+    for role, t in team.items():
+        print(t["pane"], role, t["kind"], sep="\t")
+    print(f"\nNext, run alone: iterm swarm wait {name}")
+
+
+def swarm_agent(name, role):
+    folder, team = swarm_dir(name)
+    t = team[role]
+    argv = agent_argv(t["kind"], t["model"], t["effort"], (folder / f"{role}.prompt").read_text())
+    os.execvp(argv[0], argv)
+
+
+def swarm_state(folder, team, live):
+    out = {}
+    for role, t in team.items():
+        report, asked = folder / f"{role}.md", folder / f"{role}.asked"
+        # A follow-up from the leader makes the earlier report out of date.
+        if report.exists() and not (asked.exists() and asked.stat().st_mtime > report.stat().st_mtime):
+            out[role] = "done"
+        elif t.get("pane") not in live:
+            out[role] = "stopped"  # pane closed, or the agent quit
+        elif asking_user(t["pane"]):
+            out[role] = "NEEDS USER"
+        else:
+            out[role] = "working"
+    return out
+
+
+def swarm_wait(name, secs):
+    folder, team = swarm_dir(name)
+    end, seen = time.monotonic() + secs, {}
+    while True:
+        now = time.monotonic()
+        state = swarm_state(folder, team, {a[0] for a in agents()})
+        for role, st in state.items():
+            if st == "working":
+                text = re.sub(r"[\W_]+", "", screen(team[role]["pane"]))
+                if seen.get(role, ("",))[0] != text:
+                    seen[role] = (text, now)
+                elif now - seen[role][1] > 25:
+                    state[role] = "idle, no report"
+        if "working" not in state.values() or now >= end:
+            break
+        time.sleep(3)
+    for role, st in state.items():
+        print(st, role, team[role]["pane"], sep="\t")
+    if any(s == "NEEDS USER" for s in state.values()):
+        print("\nTell the user which pane is waiting for their answer. Don't answer it for them.")
+    if any(s == "idle, no report" for s in state.values()):
+        print(f"\nIdle agents: check with iterm read PANE, or: iterm swarm say {name} ROLE 'please report'")
+    if "working" in state.values():
+        print(f"\nStill working. Run again: iterm swarm wait {name}")
+    elif all(s == "done" for s in state.values()):
+        swarm_results(name)
+
+
+def swarm_results(name):
+    folder, team = swarm_dir(name)
+    for role in team:
+        f = folder / f"{role}.md"
+        print(f"\n===== {role} ({team[role]['kind']}) =====\n{f.read_text() if f.exists() else '(no report yet)'}")
+
+
+def swarm(a):
+    if a.step == "start":
+        swarm_start(a.name, a.goal, a.agent or [], a.dir)
+    elif a.step == "wait":
+        swarm_wait(a.name, a.secs)
+    elif a.step == "results":
+        swarm_results(a.name)
+    else:
+        folder, team = swarm_dir(a.name)
+        if a.step == "stop":
+            live = {i for i, *_ in sessions()}
+            for t in team.values():
+                if t.get("pane") in live and t["pane"] != me():
+                    close(t["pane"])
+            print(f"stopped {a.name}. Reports are kept: iterm swarm results {a.name}")
+            return
+        targets = list(team) if a.step == "say" and a.role == "all" else [a.role]
+        if any(r not in team for r in targets):
+            sys.exit(f"iterm: no role {a.role}. Roles: {', '.join(team)}")
+        if a.step == "report":
+            text = Path(a.file).expanduser().read_text() if a.file else a.text
+            if not text.strip():
+                sys.exit("iterm: the report is empty")
+            (folder / f"{a.role}.md").write_text(text.rstrip() + "\n")
+            print("report handed in")
+        else:
+            for r in targets:
+                if r != a.sender:
+                    hint = (f"Reply, if needed: iterm swarm say {a.name} {a.sender} 'reply' --from ROLE"
+                            if a.sender in team else f"When done, hand in your full updated answer: iterm swarm report {a.name} {r} 'answer'")
+                    ask(team[r]["pane"], f"({a.sender} in {a.name}) {a.text} ({hint})", 0, plain=True)
+                    if a.sender not in team:
+                        (folder / f"{r}.asked").touch()
+
+
+def close(sid):
+    osa('''set {w, t, s} to findSession(item 1 of argv)
+tell application "iTerm2" to close s''', sid)
 
 
 def open_(target):
@@ -382,6 +613,26 @@ def main():
         s.add_argument("-n", "--name", default="")
         s.add_argument("-d", "--dir", default="")
         s.add_argument("cmd", nargs="?", default="")
+    s = sub.add_parser("_agent")
+    s.add_argument("name")
+    s.add_argument("role")
+    steps = sub.add_parser("swarm").add_subparsers(dest="step", required=True)
+    for step in ("start", "wait", "results", "say", "report", "stop"):
+        s = steps.add_parser(step)
+        s.add_argument("name")
+        if step == "start":
+            s.add_argument("-g", "--goal", default="")
+            s.add_argument("-a", "--agent", action="append")
+            s.add_argument("-d", "--dir", default="")
+        elif step == "wait":
+            s.add_argument("secs", nargs="?", type=int, default=90)
+        elif step in ("say", "report"):
+            s.add_argument("role")
+            s.add_argument("text", nargs="?", default="")
+            if step == "say":
+                s.add_argument("--from", dest="sender", default="leader")
+            else:
+                s.add_argument("--file", default="")
     sub.add_parser("agents")
     for op in ("ask", "btw"):
         s = sub.add_parser(op)
@@ -433,7 +684,7 @@ tell application "iTerm2"
 end tell
 return o''')
         for row in out.splitlines():
-            print(("* " if ME and row.startswith(ME) else "  ") + row)
+            print(("* " if me() and row.startswith(me()) else "  ") + row)
     elif a.op in ("tab", "window", "split", "popup"):
         if a.op == "window":
             sid = new_window()
@@ -445,7 +696,11 @@ return o''')
             rename(a.name, sid)
     elif a.op == "agents":
         for i, place, kind, name in agents():
-            print("*" if i == ME else " ", i, place, kind, name, sep="\t")
+            print("*" if i == me() else " ", i, place, kind, name, sep="\t")
+    elif a.op == "swarm":
+        swarm(a)
+    elif a.op == "_agent":
+        swarm_agent(a.name, a.role)
     elif a.op in ("ask", "btw"):
         ask(a.who, a.msg, a.wait, a.op == "btw")
     elif a.op == "side":
@@ -473,11 +728,13 @@ tell application "iTerm2"
   tell s to select
 end tell''', a.id)
     elif a.op == "close":
-        if a.id == ME:
+        if a.id == me():
             sys.exit("iterm: refusing to close your own session")
-        osa('''set {w, t, s} to findSession(item 1 of argv)
-tell application "iTerm2" to close s''', a.id)
+        close(a.id)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except PermissionError:
+        sys.exit(BLOCKED)

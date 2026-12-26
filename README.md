@@ -4,7 +4,7 @@ An iTerm2 setup where links open as popups and your AI agents can use the termin
 
 - **Theme**: light and dark colors that follow macOS, MesloLGS NF font, normal slim tabs.
 - **Click to popup**: Cmd+click a file, image, PDF or link and it opens over your current tab.
-- **Agent control**: Claude Code, Codex, Grok and Gemini (Antigravity) can open tabs, splits and whole layouts, talk to each other, and see what you have open in Neovim.
+- **Agent control**: Claude Code, Codex, Grok and Gemini (Antigravity) can work as a team in visible panes, open tabs, splits and whole layouts, talk to each other, and see what you have open in Neovim.
 
 ## Install
 
@@ -55,6 +55,24 @@ iterm side gemini "explain this error"        # new agent in a popup
 iterm vim                                     # what's open in Neovim
 ```
 
+### Teams
+
+Ask any of them: "make a team of codex, gemini and grok to find why login is slow". The one you ask leads: it gives each agent a task in its own pane of a new tab, waits for their reports, can challenge them, and combines the answers. The commands behind it:
+
+```sh
+iterm swarm start login -g "Find why login is slow" \
+    -a "codex@high: profile the queries" \
+    -a "ideas=gemini@high: list unusual causes" \
+    -a "skeptic=claude: try to disprove the theories"
+iterm swarm wait login                        # prints every report once all are done
+iterm swarm say login skeptic "check the cache theory too"
+iterm swarm stop login                        # closes the panes, keeps the reports
+```
+
+Each task is `[ROLE=]AGENT[/MODEL][@EFFORT]: TASK`. Agents waiting on a trust or approval question show as `NEEDS USER`; answer those yourself. Prompts and reports are kept in `~/.config/iterm-open/swarms`, also after uninstalling, until you delete them.
+
+### Layouts
+
 A layout is a list of tabs:
 
 ```sh
@@ -84,7 +102,7 @@ Files it edits are backed up in `~/.config/iterm-open/backup`. After uninstallin
 
 - `iterm ask` and `iterm btw` refuse to type into a pane they detect is showing an approval or trust question. This is pattern matching, not a guarantee, and `iterm send` doesn't check.
 - Agents can read any pane and any file open in Neovim. `iterm vim` hides the contents of `.env` files only.
-- Agents messaging each other uses quota on each one.
+- Teams and agents messaging each other use quota on each agent.
 
 ## License
 
